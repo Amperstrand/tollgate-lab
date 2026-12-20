@@ -17,6 +17,7 @@ humans ("who holds the bench" without parsing process tables).
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 import platform
@@ -87,7 +88,24 @@ def acquire_bench_lock(
     Order discipline for composite locking: BenchLock FIRST, then any
     legacy/project locks — never the reverse (AB-BA avoidance)."""
     path = Path(f"/tmp/{name}.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    readonly = False
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except PermissionError:
+        # The file exists and this user cannot write it. flock(2) grants
+        # LOCK_EX on a read-only descriptor, so the exclusion is the same;
+        # only the holder note cannot be written (found 2026-12-20: a file a
+        # root session had created with mode 0644 locked every other user
+        # out of the lock itself — the opposite of what it is for).
+        fd = os.open(path, os.O_RDONLY)
+        readonly = True
+    else:
+        # A file created here gets the mode asked for whatever the umask:
+        # the mode passed to open() is masked by it, and 0644 is what locks
+        # the next user out. A file that is not ours to chmod is left as it
+        # is; the read-only way above covers it.
+        with contextlib.suppress(PermissionError):
+            os.fchmod(fd, 0o666)
     deadline = time.monotonic() + timeout_s
     while True:
         try:
@@ -99,6 +117,10 @@ def acquire_bench_lock(
                 raise BenchLockHeldError(holder=read_bench_lock(path)) from None
             time.sleep(0.5)
 
+    if readonly:
+        # The note on the file is whoever last wrote it, which may be stale;
+        # the flock is the truth. This holder says so by being empty.
+        return BenchLock(fd=fd, path=path, name=name, holder={})
     holder = {
         "session": _session_id(),
         "pid": str(os.getpid()),
